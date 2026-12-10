@@ -37,7 +37,6 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
-import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -45,6 +44,9 @@ import java.util.Collections;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
+
+import io.github.libxposed.service.XposedService;
 
 public class MainActivity extends AppCompatActivity {
     private static final String BACKUP_FILE_NAME = "hide-my-device.json";
@@ -85,7 +87,6 @@ public class MainActivity extends AppCompatActivity {
 
     private SharedPreferences prefs;
     private ProfileManager profileManager;
-    private boolean worldReadable;
 
     private View fab;
     private TextView statusText;
@@ -102,24 +103,34 @@ public class MainActivity extends AppCompatActivity {
                 // Nothing to do either way: the snackbar covers the refusal.
             });
 
-    /** Replaced by {@link Hook} to return true when the framework has loaded the module. */
-    public static boolean isModuleActive() {
-        return false;
+    private final Consumer<XposedService> serviceListener = service -> {
+        SharedPreferences resolved = resolvePreferences();
+        if (resolved != prefs) {
+            prefs = resolved;
+            profileManager = new ProfileManager(prefs);
+        }
+        refresh();
+    };
+
+    private SharedPreferences resolvePreferences() {
+        XposedService service = HideMyDeviceApp.getXposedService();
+        if (service != null) {
+            try {
+                return service.getRemotePreferences(Prefs.NAME);
+            } catch (UnsupportedOperationException ignored) {
+                // Framework does not support remote preferences; fall back to private storage.
+            }
+        }
+        return getSharedPreferences(Prefs.NAME, MODE_PRIVATE);
     }
 
     @Override
-    @SuppressWarnings("deprecation")
     protected void onCreate(Bundle savedInstanceState) {
         DynamicColors.applyToActivityIfAvailable(this);
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
-        try {
-            prefs = getSharedPreferences(Prefs.NAME, MODE_WORLD_READABLE);
-            worldReadable = true;
-        } catch (SecurityException e) {
-            prefs = getSharedPreferences(Prefs.NAME, MODE_PRIVATE);
-        }
+        prefs = resolvePreferences();
         profileManager = new ProfileManager(prefs);
 
         statusCard = findViewById(R.id.status_card);
@@ -181,6 +192,24 @@ public class MainActivity extends AppCompatActivity {
 
         requestNotificationPermission();
         UpdateChecker.checkInBackground(this, prefs, false, this::offerUpdate);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        HideMyDeviceApp.addServiceListener(serviceListener);
+        SharedPreferences resolved = resolvePreferences();
+        if (resolved != prefs) {
+            prefs = resolved;
+            profileManager = new ProfileManager(prefs);
+        }
+        refresh();
+    }
+
+    @Override
+    protected void onStop() {
+        HideMyDeviceApp.removeServiceListener(serviceListener);
+        super.onStop();
     }
 
     /**
@@ -326,7 +355,7 @@ public class MainActivity extends AppCompatActivity {
     // ------------------------------------------------------------------ state
 
     private void showStatus() {
-        boolean active = worldReadable || isModuleActive();
+        boolean active = HideMyDeviceApp.getXposedService() != null;
         statusText.setText(active ? R.string.status_active : R.string.status_inactive);
         statusIcon.setImageResource(active ? R.drawable.ic_shield_on : R.drawable.ic_shield_off);
         int bg = MaterialColors.getColor(statusCard, active
@@ -386,26 +415,12 @@ public class MainActivity extends AppCompatActivity {
         if (editor != null) {
             editor.commit();
         }
-        if (!worldReadable) {
-            makeReadableForClassicXposed();
-        }
         refresh();
         show(message);
     }
 
     private void show(CharSequence message) {
         Snackbar.make(fab, message, Snackbar.LENGTH_SHORT).setAnchorView(fab).show();
-    }
-
-    @SuppressWarnings("ResultOfMethodCallIgnored")
-    private void makeReadableForClassicXposed() {
-        File dataDir = new File(getApplicationInfo().dataDir);
-        File prefsDir = new File(dataDir, "shared_prefs");
-        File file = new File(prefsDir, Prefs.NAME + ".xml");
-        dataDir.setExecutable(true, false);
-        prefsDir.setExecutable(true, false);
-        prefsDir.setReadable(true, false);
-        file.setReadable(true, false);
     }
 
     // ------------------------------------------------------------------ fields
