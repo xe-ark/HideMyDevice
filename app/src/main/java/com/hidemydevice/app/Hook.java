@@ -3,6 +3,7 @@ package com.hidemydevice.app;
 import android.accounts.Account;
 import android.accounts.AccountManager;
 import android.bluetooth.BluetoothAdapter;
+import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.ComponentInfo;
 import android.content.pm.PackageInfo;
@@ -23,8 +24,11 @@ import android.provider.Settings;
 import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
+import android.util.Log;
 import android.view.inputmethod.InputMethodInfo;
 import android.view.inputmethod.InputMethodManager;
+
+import androidx.annotation.NonNull;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -40,8 +44,8 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
-import java.util.HashMap;
 import java.util.Enumeration;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -52,19 +56,15 @@ import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
-import de.robv.android.xposed.IXposedHookLoadPackage;
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XC_MethodReplacement;
-import de.robv.android.xposed.XSharedPreferences;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
+import io.github.libxposed.api.XposedInterface;
+import io.github.libxposed.api.XposedModule;
 
 /**
- * Xposed entry point (see assets/xposed_init). Runs inside every app selected in the module scope.
+ * Xposed entry point (see META-INF/xposed/java_init.list). Runs inside every app selected in the
+ * module scope.
  */
-public class Hook implements IXposedHookLoadPackage {
-    private static final String TAG = "HideMyDevice: ";
+public class Hook extends XposedModule {
+    private static final String TAG = "HideMyDevice";
     private static final String ADVERTISING_INFO_CLASS =
             "com.google.android.gms.ads.identifier.AdvertisingIdClient$Info";
     private static final String PACKAGE_MANAGER_CLASS = "android.app.ApplicationPackageManager";
@@ -73,27 +73,24 @@ public class Hook implements IXposedHookLoadPackage {
     private static final AtomicBoolean installed = new AtomicBoolean();
     private static final Random SENSOR_RANDOM = new Random();
 
+    public Hook() {
+    }
+
     @Override
-    public void handleLoadPackage(LoadPackageParam lpparam) {
-        if (Prefs.PACKAGE.equals(lpparam.packageName)) {
-            try {
-                XposedHelpers.findAndHookMethod(MainActivity.class.getName(), lpparam.classLoader,
-                        "isModuleActive", XC_MethodReplacement.returnConstant(true));
-            } catch (Throwable t) {
-                XposedBridge.log(TAG + t);
-            }
-            return;
-        }
-        if ("android".equals(lpparam.packageName)) {
+    public void onPackageReady(@NonNull PackageReadyParam param) {
+        String packageName = param.getPackageName();
+        if (Prefs.PACKAGE.equals(packageName) || "android".equals(packageName)) {
             return;
         }
         if (!installed.compareAndSet(false, true)) {
             return;
         }
 
-        XSharedPreferences prefs = new XSharedPreferences(Prefs.PACKAGE, Prefs.NAME);
-        if (!prefs.getFile().canRead()) {
-            XposedBridge.log(TAG + "cannot read " + prefs.getFile() + " in " + lpparam.packageName);
+        SharedPreferences prefs;
+        try {
+            prefs = getRemotePreferences(Prefs.NAME);
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "cannot get remote preferences in " + packageName, t);
             return;
         }
         if (!prefs.getBoolean(Prefs.ENABLED, true)) {
@@ -109,7 +106,7 @@ public class Hook implements IXposedHookLoadPackage {
         hookNetwork(values);
         hookSettings(values);
         hookMediaDrm(values);
-        hookAdvertisingId(values, lpparam.classLoader);
+        hookAdvertisingId(values, param.getClassLoader());
 
         hookVpnHiding(prefs);
         hookDeveloperMode(prefs);
@@ -124,7 +121,7 @@ public class Hook implements IXposedHookLoadPackage {
         hookProxy(prefs, values);
     }
 
-    private static Map<Field, String> load(XSharedPreferences prefs) {
+    private static Map<Field, String> load(SharedPreferences prefs) {
         Map<Field, String> fresh =
                 prefs.getBoolean(Prefs.RANDOM_EACH_LAUNCH, false) ? Randomizer.all() : null;
         Map<Field, String> values = new EnumMap<>(Field.class);
@@ -141,7 +138,7 @@ public class Hook implements IXposedHookLoadPackage {
         return values;
     }
 
-    private static void hookTelephony(Map<Field, String> v) {
+    private void hookTelephony(Map<Field, String> v) {
         Class<?> tm = TelephonyManager.class;
         constant(tm, "getDeviceId", v.get(Field.IMEI));
         constant(tm, "getImei", v.get(Field.IMEI));
@@ -174,7 +171,7 @@ public class Hook implements IXposedHookLoadPackage {
         constant(tm, "getNetworkCountryIsoForPhone", v.get(Field.SIM_COUNTRY));
     }
 
-    private static void hookBuild(Map<Field, String> v) {
+    private void hookBuild(Map<Field, String> v) {
         setBuildField("BRAND", v.get(Field.BRAND));
         setBuildField("MANUFACTURER", v.get(Field.MANUFACTURER));
         setBuildField("MODEL", v.get(Field.MODEL));
@@ -206,7 +203,7 @@ public class Hook implements IXposedHookLoadPackage {
      * {@code .odm.}, {@code .vendor_dlkm.} and friends) are matched by suffix so a new partition
      * prefix on a future release does not quietly leak the real value.
      */
-    private static void hookSystemProperties(Map<Field, String> v, String serial) {
+    private void hookSystemProperties(Map<Field, String> v, String serial) {
         Map<String, String> exact = new HashMap<>();
         Map<String, String> productSuffix = new HashMap<>();
 
@@ -243,27 +240,24 @@ public class Hook implements IXposedHookLoadPackage {
             return;
         }
 
-        Class<?> systemProperties =
-                XposedHelpers.findClassIfExists("android.os.SystemProperties", null);
+        Class<?> systemProperties = findClassIfExists("android.os.SystemProperties", null);
         if (systemProperties == null) {
-            XposedBridge.log(TAG + "no android.os.SystemProperties");
+            log(Log.WARN, TAG, "no android.os.SystemProperties");
             return;
         }
-        hookAll(systemProperties, "get", new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                if (param.args.length == 0 || !(param.args[0] instanceof String)) {
-                    return;
-                }
-                String key = (String) param.args[0];
+        hookAll(systemProperties, "get", chain -> {
+            List<Object> args = chain.getArgs();
+            if (!args.isEmpty() && args.get(0) instanceof String) {
+                String key = (String) args.get(0);
                 String value = exact.get(key);
                 if (value == null && key.startsWith("ro.product.")) {
                     value = productSuffix.get(key.substring(key.lastIndexOf('.') + 1));
                 }
                 if (value != null) {
-                    param.setResult(value);
+                    return value;
                 }
             }
+            return chain.proceed();
         });
     }
 
@@ -273,29 +267,29 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
-    private static void setVersionField(String name, String value) {
+    private void setVersionField(String name, String value) {
         if (value == null) {
             return;
         }
         try {
-            XposedHelpers.setStaticObjectField(Build.VERSION.class, name, value);
+            setStaticObjectField(Build.VERSION.class, name, value);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "Build.VERSION." + name + ": " + t);
+            log(Log.WARN, TAG, "Build.VERSION." + name, t);
         }
     }
 
-    private static void setBuildField(String name, String value) {
+    private void setBuildField(String name, String value) {
         if (value == null) {
             return;
         }
         try {
-            XposedHelpers.setStaticObjectField(Build.class, name, value);
+            setStaticObjectField(Build.class, name, value);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "Build." + name + ": " + t);
+            log(Log.WARN, TAG, "Build." + name, t);
         }
     }
 
-    private static void hookNetwork(Map<Field, String> v) {
+    private void hookNetwork(Map<Field, String> v) {
         constant(WifiInfo.class, "getMacAddress", v.get(Field.WIFI_MAC));
         constant(WifiInfo.class, "getBSSID", v.get(Field.BSSID));
         String ssid = v.get(Field.SSID);
@@ -304,105 +298,99 @@ public class Hook implements IXposedHookLoadPackage {
 
         byte[] wifiMac = macBytes(v.get(Field.WIFI_MAC));
         if (wifiMac != null) {
-            hookAll(NetworkInterface.class, "getHardwareAddress", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    if ("wlan0".equals(((NetworkInterface) param.thisObject).getName())) {
-                        param.setResult(wifiMac.clone());
-                    }
+            hookAll(NetworkInterface.class, "getHardwareAddress", chain -> {
+                NetworkInterface ni = (NetworkInterface) chain.getThisObject();
+                if (ni != null && "wlan0".equals(ni.getName())) {
+                    return wifiMac.clone();
                 }
+                return chain.proceed();
             });
         }
     }
 
-    private static void hookSettings(Map<Field, String> v) {
+    private void hookSettings(Map<Field, String> v) {
         String androidId = v.get(Field.ANDROID_ID);
         String btMac = v.get(Field.BT_MAC);
         String defaultIme = v.get(Field.DEFAULT_KEYBOARD_ID);
 
-        XC_MethodHook hook = new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                if (param.args.length < 2) {
-                    return;
-                }
-                Object name = param.args[1];
+        XposedInterface.Hooker hooker = chain -> {
+            List<Object> args = chain.getArgs();
+            if (args.size() >= 2) {
+                Object name = args.get(1);
                 if (androidId != null && Settings.Secure.ANDROID_ID.equals(name)) {
-                    param.setResult(androidId);
+                    return androidId;
                 } else if (btMac != null && "bluetooth_address".equals(name)) {
-                    param.setResult(btMac);
+                    return btMac;
                 } else if (defaultIme != null && Settings.Secure.DEFAULT_INPUT_METHOD.equals(name)) {
-                    param.setResult(defaultIme);
+                    return defaultIme;
                 }
             }
+            return chain.proceed();
         };
 
-        if (hookAll(Settings.Secure.class, "getStringForUser", hook) == 0) {
-            hookAll(Settings.Secure.class, "getString", hook);
+        if (hookAll(Settings.Secure.class, "getStringForUser", hooker) == 0) {
+            hookAll(Settings.Secure.class, "getString", hooker);
         }
     }
 
-    private static void hookMediaDrm(Map<Field, String> v) {
+    private void hookMediaDrm(Map<Field, String> v) {
         byte[] id = hexBytes(v.get(Field.MEDIA_DRM));
         if (id == null) {
             return;
         }
-        hookAll(MediaDrm.class, "getPropertyByteArray", new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                if (param.args.length > 0 && MediaDrm.PROPERTY_DEVICE_UNIQUE_ID.equals(param.args[0])) {
-                    param.setResult(id.clone());
-                }
+        hookAll(MediaDrm.class, "getPropertyByteArray", chain -> {
+            List<Object> args = chain.getArgs();
+            if (!args.isEmpty() && MediaDrm.PROPERTY_DEVICE_UNIQUE_ID.equals(args.get(0))) {
+                return id.clone();
             }
+            return chain.proceed();
         });
     }
 
-    private static void hookAdvertisingId(Map<Field, String> v, ClassLoader appClassLoader) {
+    private void hookAdvertisingId(Map<Field, String> v, ClassLoader appClassLoader) {
         String id = v.get(Field.ADVERTISING_ID);
         if (id == null) {
             return;
         }
-        Class<?> info = XposedHelpers.findClassIfExists(ADVERTISING_INFO_CLASS, appClassLoader);
+        Class<?> info = findClassIfExists(ADVERTISING_INFO_CLASS, appClassLoader);
         if (info != null) {
             constant(info, "getId", id);
         }
     }
 
-    private static void hookVpnHiding(XSharedPreferences prefs) {
+    private void hookVpnHiding(SharedPreferences prefs) {
         if (!prefs.getBoolean(Prefs.HIDE_VPN, false)) {
             return;
         }
-        hookAll(ConnectivityManager.class, "getNetworkCapabilities", new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                NetworkCapabilities nc = (NetworkCapabilities) param.getResult();
-                if (nc == null) {
-                    return;
-                }
-                try {
-                    XposedHelpers.callMethod(nc, "removeTransportType", NetworkCapabilities.TRANSPORT_VPN);
-                    XposedHelpers.callMethod(nc, "addCapability", NetworkCapabilities.NET_CAPABILITY_NOT_VPN);
-                } catch (Throwable ignored) {
-                }
+        hookAll(ConnectivityManager.class, "getNetworkCapabilities", chain -> {
+            NetworkCapabilities nc = (NetworkCapabilities) chain.proceed();
+            if (nc == null) {
+                return null;
             }
+            try {
+                invokeMethod(nc, "removeTransportType",
+                        new Class<?>[]{int.class}, NetworkCapabilities.TRANSPORT_VPN);
+                invokeMethod(nc, "addCapability",
+                        new Class<?>[]{int.class}, NetworkCapabilities.NET_CAPABILITY_NOT_VPN);
+            } catch (Throwable ignored) {
+            }
+            return nc;
         });
 
-        hookAll(NetworkInterface.class, "getNetworkInterfaces", new XC_MethodHook() {
-            @Override
-            @SuppressWarnings("unchecked")
-            protected void afterHookedMethod(MethodHookParam param) {
-                Object result = param.getResult();
-                if (result == null) {
-                    return;
-                }
-                List<NetworkInterface> kept = new ArrayList<>();
-                for (NetworkInterface ni : Collections.list((Enumeration<NetworkInterface>) result)) {
-                    if (!isTunnel(ni.getName())) {
-                        kept.add(ni);
-                    }
-                }
-                param.setResult(Collections.enumeration(kept));
+        hookAll(NetworkInterface.class, "getNetworkInterfaces", chain -> {
+            Object result = chain.proceed();
+            if (result == null) {
+                return null;
             }
+            @SuppressWarnings("unchecked")
+            Enumeration<NetworkInterface> enumeration = (Enumeration<NetworkInterface>) result;
+            List<NetworkInterface> kept = new ArrayList<>();
+            for (NetworkInterface ni : Collections.list(enumeration)) {
+                if (!isTunnel(ni.getName())) {
+                    kept.add(ni);
+                }
+            }
+            return Collections.enumeration(kept);
         });
     }
 
@@ -412,152 +400,135 @@ public class Hook implements IXposedHookLoadPackage {
                 || name.startsWith("wg") || name.startsWith("tap");
     }
 
-    private static void hookDeveloperMode(XSharedPreferences prefs) {
+    private void hookDeveloperMode(SharedPreferences prefs) {
         if (!prefs.getBoolean(Prefs.HIDE_DEV_MODE, false)) {
             return;
         }
-        XC_MethodHook hook = new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                if (param.args.length < 2) {
-                    return;
-                }
-                String name = String.valueOf(param.args[1]);
+        XposedInterface.Hooker hooker = chain -> {
+            List<Object> args = chain.getArgs();
+            if (args.size() >= 2) {
+                String name = String.valueOf(args.get(1));
                 if (Settings.Global.DEVELOPMENT_SETTINGS_ENABLED.equals(name)
                         || Settings.Global.ADB_ENABLED.equals(name)
                         || "adb_wifi_enabled".equals(name)) {
-                    param.setResult(param.method.getName().startsWith("getInt") ? (Object) 0 : "0");
+                    return chain.getExecutable().getName().startsWith("getInt") ? (Object) 0 : "0";
                 }
             }
+            return chain.proceed();
         };
         // The *ForUser variants are what the framework actually routes to on recent releases; the
         // plain ones remain for older ones and for apps that reflect into them directly.
-        hookAll(Settings.Global.class, "getInt", hook);
-        hookAll(Settings.Global.class, "getIntForUser", hook);
-        hookAll(Settings.Global.class, "getString", hook);
-        hookAll(Settings.Global.class, "getStringForUser", hook);
+        hookAll(Settings.Global.class, "getInt", hooker);
+        hookAll(Settings.Global.class, "getIntForUser", hooker);
+        hookAll(Settings.Global.class, "getString", hooker);
+        hookAll(Settings.Global.class, "getStringForUser", hooker);
     }
 
-    private static void hookPlayStoreInstaller(XSharedPreferences prefs) {
+    private void hookPlayStoreInstaller(SharedPreferences prefs) {
         if (!prefs.getBoolean(Prefs.SPOOF_PLAY_STORE, false)) {
             return;
         }
-        Class<?> pm = XposedHelpers.findClassIfExists(PACKAGE_MANAGER_CLASS, null);
+        Class<?> pm = findClassIfExists(PACKAGE_MANAGER_CLASS, null);
         if (pm == null) {
-            XposedBridge.log(TAG + "no " + PACKAGE_MANAGER_CLASS);
+            log(Log.WARN, TAG, "no " + PACKAGE_MANAGER_CLASS);
             return;
         }
-        hookAll(pm, "getInstallerPackageName", XC_MethodReplacement.returnConstant(PLAY_STORE));
+        hookAll(pm, "getInstallerPackageName", chain -> PLAY_STORE);
 
         // Deprecated since API 30. An app that asks getInstallSourceInfo() instead still sees the
         // real installer unless its fields are rewritten too, which makes the spoof trivial to spot.
-        hookAll(pm, "getInstallSourceInfo", new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                Object info = param.getResult();
-                if (info == null) {
-                    return;
-                }
-                for (String field : new String[]{
-                        "mInitiatingPackageName", "mInstallingPackageName", "mOriginatingPackageName",
-                        "mUpdateOwnerPackageName"}) {
-                    try {
-                        XposedHelpers.setObjectField(info, field, PLAY_STORE);
-                    } catch (Throwable ignored) {
-                        // Field names differ between releases; set the ones that exist.
-                    }
+        hookAll(pm, "getInstallSourceInfo", chain -> {
+            Object info = chain.proceed();
+            if (info == null) {
+                return null;
+            }
+            for (String field : new String[]{
+                    "mInitiatingPackageName", "mInstallingPackageName", "mOriginatingPackageName",
+                    "mUpdateOwnerPackageName"}) {
+                try {
+                    setObjectField(info, field, PLAY_STORE);
+                } catch (Throwable ignored) {
+                    // Field names differ between releases; set the ones that exist.
                 }
             }
+            return info;
         });
     }
 
-    private static void hookKeyboards(Map<Field, String> v) {
+    private void hookKeyboards(Map<Field, String> v) {
         Set<String> hidden = csv(v.get(Field.HIDDEN_KEYBOARDS));
         if (hidden.isEmpty()) {
             return;
         }
-        XC_MethodHook hook = new XC_MethodHook() {
-            @Override
+        XposedInterface.Hooker hooker = chain -> {
             @SuppressWarnings("unchecked")
-            protected void afterHookedMethod(MethodHookParam param) {
-                List<InputMethodInfo> list = (List<InputMethodInfo>) param.getResult();
-                if (list == null) {
-                    return;
-                }
-                List<InputMethodInfo> kept = new ArrayList<>();
-                for (InputMethodInfo info : list) {
-                    if (!hidden.contains(info.getPackageName())) {
-                        kept.add(info);
-                    }
-                }
-                param.setResult(kept);
+            List<InputMethodInfo> list = (List<InputMethodInfo>) chain.proceed();
+            if (list == null) {
+                return null;
             }
+            List<InputMethodInfo> kept = new ArrayList<>();
+            for (InputMethodInfo info : list) {
+                if (!hidden.contains(info.getPackageName())) {
+                    kept.add(info);
+                }
+            }
+            return kept;
         };
-        hookAll(InputMethodManager.class, "getInputMethodList", hook);
-        hookAll(InputMethodManager.class, "getEnabledInputMethodList", hook);
+        hookAll(InputMethodManager.class, "getInputMethodList", hooker);
+        hookAll(InputMethodManager.class, "getEnabledInputMethodList", hooker);
     }
 
-    private static void hookLanScan(XSharedPreferences prefs) {
+    private void hookLanScan(SharedPreferences prefs) {
         if (!prefs.getBoolean(Prefs.SPOOF_LAN_SCAN, false)) {
             return;
         }
         // Loopback is deliberately left alone: apps run their own local servers on it (WebView
         // proxies, media servers), and blocking those breaks the app rather than hiding anything.
-        hookAll(InetAddress.class, "isReachable", new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                InetAddress address = (InetAddress) param.thisObject;
-                if (address != null && address.isSiteLocalAddress()) {
-                    param.setResult(false);
-                }
+        hookAll(InetAddress.class, "isReachable", chain -> {
+            InetAddress address = (InetAddress) chain.getThisObject();
+            if (address != null && address.isSiteLocalAddress()) {
+                return false;
             }
+            return chain.proceed();
         });
 
-        hookAll(Socket.class, "connect", new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                if (param.args.length == 0 || !(param.args[0] instanceof InetSocketAddress)) {
-                    return;
-                }
-                InetAddress address = ((InetSocketAddress) param.args[0]).getAddress();
+        hookAll(Socket.class, "connect", chain -> {
+            List<Object> args = chain.getArgs();
+            if (!args.isEmpty() && args.get(0) instanceof InetSocketAddress) {
+                InetAddress address = ((InetSocketAddress) args.get(0)).getAddress();
                 if (address != null && address.isSiteLocalAddress()) {
-                    param.setThrowable(new SocketTimeoutException("Connection timed out"));
+                    throw new SocketTimeoutException("Connection timed out");
                 }
             }
+            return chain.proceed();
         });
     }
 
-    private static void hookWifiScans(XSharedPreferences prefs) {
+    private void hookWifiScans(SharedPreferences prefs) {
         if (!prefs.getBoolean(Prefs.SPOOF_WIFI_SCANS, false)) {
             return;
         }
         // An empty list is what the platform itself returns without location permission, so it is
         // the one plausible answer available; fabricating ScanResults would not survive inspection.
-        hookAll(WifiManager.class, "getScanResults",
-                XC_MethodReplacement.returnConstant(new ArrayList<ScanResult>()));
+        hookAll(WifiManager.class, "getScanResults", chain -> new ArrayList<ScanResult>());
     }
 
-    private static void hookGeoLocationTimezone(Map<Field, String> v) {
+    private void hookGeoLocationTimezone(Map<Field, String> v) {
         String zoneId = v.get(Field.TIMEZONE);
         if (zoneId != null) {
             TimeZone zone = TimeZone.getTimeZone(zoneId);
             if (!zone.getID().equalsIgnoreCase(zoneId)) {
                 // getTimeZone falls back to GMT for an unknown id rather than failing, which would
                 // silently put the app in UTC.
-                XposedBridge.log(TAG + "unknown timezone " + zoneId);
+                log(Log.WARN, TAG, "unknown timezone " + zoneId);
             } else {
                 try {
                     TimeZone.setDefault(zone);
                     // getDefault() is specified to hand back a copy; sharing one instance lets an
                     // app that calls setRawOffset on it corrupt every other caller's zone.
-                    hookAll(TimeZone.class, "getDefault", new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            param.setResult(zone.clone());
-                        }
-                    });
+                    hookAll(TimeZone.class, "getDefault", chain -> zone.clone());
                 } catch (Throwable t) {
-                    XposedBridge.log(TAG + "hookTimezone: " + t);
+                    log(Log.WARN, TAG, "hookTimezone", t);
                 }
             }
         }
@@ -576,7 +547,7 @@ public class Hook implements IXposedHookLoadPackage {
      * the app's own configuration in {@code ActivityThread.handleBindApplication}, which runs after
      * this one and resets the default, so a value set here would simply be overwritten.
      */
-    private static void hookRegion(String region) {
+    private void hookRegion(String region) {
         if (region == null) {
             return;
         }
@@ -585,30 +556,27 @@ public class Hook implements IXposedHookLoadPackage {
         // classes, so the callback has to stay cheap. It normally hands back the same instance
         // every time, so remembering the last one seen avoids rebuilding the spoofed locale.
         AtomicReference<Locale[]> memo = new AtomicReference<>();
-        hookAll(Locale.class, "getDefault", new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                Locale real = (Locale) param.getResult();
-                if (real == null || country.equals(real.getCountry())) {
-                    return;
-                }
-                // The {real, spoofed} pair is published as one array so a caller on another
-                // thread can never read one half against the other's language.
-                Locale[] cached = memo.get();
-                if (cached == null || cached[0] != real) {
-                    cached = new Locale[]{
-                            real, new Locale(real.getLanguage(), country, real.getVariant())};
-                    memo.set(cached);
-                }
-                param.setResult(cached[1]);
+        hookAll(Locale.class, "getDefault", chain -> {
+            Locale real = (Locale) chain.proceed();
+            if (real == null || country.equals(real.getCountry())) {
+                return real;
             }
+            // The {real, spoofed} pair is published as one array so a caller on another
+            // thread can never read one half against the other's language.
+            Locale[] cached = memo.get();
+            if (cached == null || cached[0] != real) {
+                cached = new Locale[]{
+                        real, new Locale(real.getLanguage(), country, real.getVariant())};
+                memo.set(cached);
+            }
+            return cached[1];
         });
     }
 
-    private static void hookLocation(String latitude, String longitude) {
+    private void hookLocation(String latitude, String longitude) {
         if (latitude == null || longitude == null) {
             if (latitude != null || longitude != null) {
-                XposedBridge.log(TAG + "latitude and longitude must both be set to spoof a position");
+                log(Log.WARN, TAG, "latitude and longitude must both be set to spoof a position");
             }
             return;
         }
@@ -618,33 +586,30 @@ public class Hook implements IXposedHookLoadPackage {
             lat = Double.parseDouble(latitude);
             lng = Double.parseDouble(longitude);
         } catch (NumberFormatException e) {
-            XposedBridge.log(TAG + "bad coordinates " + latitude + "," + longitude);
+            log(Log.WARN, TAG, "bad coordinates " + latitude + "," + longitude);
             return;
         }
 
-        hookAll(Location.class, "getLatitude", XC_MethodReplacement.returnConstant(lat));
-        hookAll(Location.class, "getLongitude", XC_MethodReplacement.returnConstant(lng));
+        hookAll(Location.class, "getLatitude", chain -> lat);
+        hookAll(Location.class, "getLongitude", chain -> lng);
 
-        hookAll(LocationManager.class, "getLastKnownLocation", new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                Location location = (Location) param.getResult();
-                if (location == null) {
-                    // A fix with no timestamp or accuracy is rejected as stale by most callers, so
-                    // the fabricated one has to look like it was taken just now.
-                    location = new Location(LocationManager.GPS_PROVIDER);
-                    location.setAccuracy(10f);
-                    location.setTime(System.currentTimeMillis());
-                    location.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
-                }
-                location.setLatitude(lat);
-                location.setLongitude(lng);
-                param.setResult(location);
+        hookAll(LocationManager.class, "getLastKnownLocation", chain -> {
+            Location location = (Location) chain.proceed();
+            if (location == null) {
+                // A fix with no timestamp or accuracy is rejected as stale by most callers, so
+                // the fabricated one has to look like it was taken just now.
+                location = new Location(LocationManager.GPS_PROVIDER);
+                location.setAccuracy(10f);
+                location.setTime(System.currentTimeMillis());
+                location.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
             }
+            location.setLatitude(lat);
+            location.setLongitude(lng);
+            return location;
         });
     }
 
-    private static void hookAccounts(Map<Field, String> v) {
+    private void hookAccounts(Map<Field, String> v) {
         Set<String> emails = csv(v.get(Field.VIRTUAL_GMAIL));
         if (emails.isEmpty()) {
             return;
@@ -659,51 +624,43 @@ public class Hook implements IXposedHookLoadPackage {
             }
             accounts = list.toArray(new Account[0]);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "hookAccounts: " + t);
+            log(Log.WARN, TAG, "hookAccounts", t);
             return;
         }
 
-        hookAll(AccountManager.class, "getAccounts", new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                param.setResult(accounts.clone());
-            }
-        });
+        hookAll(AccountManager.class, "getAccounts", chain -> accounts.clone());
 
-        hookAll(AccountManager.class, "getAccountsByType", new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                if (param.args.length > 0 && "com.google".equals(param.args[0])) {
-                    param.setResult(accounts.clone());
-                }
+        hookAll(AccountManager.class, "getAccountsByType", chain -> {
+            List<Object> args = chain.getArgs();
+            if (!args.isEmpty() && "com.google".equals(args.get(0))) {
+                return accounts.clone();
             }
+            return chain.proceed();
         });
     }
 
-    private static void hookHiddenApps(Map<Field, String> v) {
+    private void hookHiddenApps(Map<Field, String> v) {
         Set<String> hidden = csv(v.get(Field.HIDDEN_APPS));
         // The module conceals itself whether or not a hide list was configured. A tool whose job is
         // concealment should not be the one package every scoped app can still enumerate.
         hidden.add(Prefs.PACKAGE);
 
-        Class<?> pm = XposedHelpers.findClassIfExists(PACKAGE_MANAGER_CLASS, null);
+        Class<?> pm = findClassIfExists(PACKAGE_MANAGER_CLASS, null);
         if (pm == null) {
-            XposedBridge.log(TAG + "no " + PACKAGE_MANAGER_CLASS);
+            log(Log.WARN, TAG, "no " + PACKAGE_MANAGER_CLASS);
             return;
         }
 
         // Filtering the two list APIs is not enough on its own. Detection almost never enumerates;
         // it asks for the package it already suspects, so the by-name lookups have to fail the same
         // way they would for a package that genuinely is not installed.
-        XC_MethodHook notInstalled = new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                if (param.args.length > 0 && param.args[0] instanceof String
-                        && hidden.contains(param.args[0])) {
-                    param.setThrowable(
-                            new PackageManager.NameNotFoundException((String) param.args[0]));
-                }
+        XposedInterface.Hooker notInstalled = chain -> {
+            List<Object> args = chain.getArgs();
+            if (!args.isEmpty() && args.get(0) instanceof String
+                    && hidden.contains(args.get(0))) {
+                throw new PackageManager.NameNotFoundException((String) args.get(0));
             }
+            return chain.proceed();
         };
         // Only methods that declare NameNotFoundException; throwing it from one that does not
         // would surface as an UndeclaredThrowableException and be louder than the real answer.
@@ -715,36 +672,34 @@ public class Hook implements IXposedHookLoadPackage {
         hookAll(pm, "getPackageUidAsUser", notInstalled);
         hookAll(pm, "getPackageGids", notInstalled);
 
-        XC_MethodHook noIntent = new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                if (param.args.length > 0 && param.args[0] instanceof String
-                        && hidden.contains(param.args[0])) {
-                    param.setResult(null);
-                }
+        XposedInterface.Hooker noIntent = chain -> {
+            List<Object> args = chain.getArgs();
+            if (!args.isEmpty() && args.get(0) instanceof String
+                    && hidden.contains(args.get(0))) {
+                return null;
             }
+            return chain.proceed();
         };
         hookAll(pm, "getLaunchIntentForPackage", noIntent);
         hookAll(pm, "getLeanbackLaunchIntentForPackage", noIntent);
 
         // An app that resolves an intent can discover a package without ever naming it.
-        XC_MethodHook filterResolveInfo = new XC_MethodHook() {
-            @Override
-            @SuppressWarnings("unchecked")
-            protected void afterHookedMethod(MethodHookParam param) {
-                Object result = param.getResult();
-                if (result instanceof List) {
-                    List<Object> kept = new ArrayList<>();
-                    for (Object info : (List<Object>) result) {
-                        if (!hidden.contains(resolvedPackage(info))) {
-                            kept.add(info);
-                        }
+        XposedInterface.Hooker filterResolveInfo = chain -> {
+            Object result = chain.proceed();
+            if (result instanceof List) {
+                @SuppressWarnings("unchecked")
+                List<Object> list = (List<Object>) result;
+                List<Object> kept = new ArrayList<>();
+                for (Object info : list) {
+                    if (!hidden.contains(resolvedPackage(info))) {
+                        kept.add(info);
                     }
-                    param.setResult(kept);
-                } else if (result != null && hidden.contains(resolvedPackage(result))) {
-                    param.setResult(null);
                 }
+                return kept;
+            } else if (result != null && hidden.contains(resolvedPackage(result))) {
+                return null;
             }
+            return result;
         };
         for (String name : new String[]{"queryIntentActivities", "queryIntentActivityOptions",
                 "queryIntentServices", "queryBroadcastReceivers", "queryContentProviders",
@@ -752,77 +707,65 @@ public class Hook implements IXposedHookLoadPackage {
             hookAll(pm, name, filterResolveInfo);
         }
 
-        hookAll(pm, "getPackagesForUid", new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                String[] packages = (String[]) param.getResult();
-                if (packages == null) {
-                    return;
-                }
-                List<String> kept = new ArrayList<>();
-                for (String name : packages) {
-                    if (!hidden.contains(name)) {
-                        kept.add(name);
-                    }
-                }
-                param.setResult(kept.isEmpty() ? null : kept.toArray(new String[0]));
+        hookAll(pm, "getPackagesForUid", chain -> {
+            String[] packages = (String[]) chain.proceed();
+            if (packages == null) {
+                return null;
             }
+            List<String> kept = new ArrayList<>();
+            for (String name : packages) {
+                if (!hidden.contains(name)) {
+                    kept.add(name);
+                }
+            }
+            return kept.isEmpty() ? null : kept.toArray(new String[0]);
         });
 
-        hookAll(pm, "getInstalledPackages", new XC_MethodHook() {
-            @Override
+        hookAll(pm, "getInstalledPackages", chain -> {
             @SuppressWarnings("unchecked")
-            protected void afterHookedMethod(MethodHookParam param) {
-                List<PackageInfo> list = (List<PackageInfo>) param.getResult();
-                if (list == null) {
-                    return;
-                }
-                List<PackageInfo> kept = new ArrayList<>();
-                for (PackageInfo info : list) {
-                    if (!hidden.contains(info.packageName)) {
-                        kept.add(info);
-                    }
-                }
-                param.setResult(kept);
+            List<PackageInfo> list = (List<PackageInfo>) chain.proceed();
+            if (list == null) {
+                return null;
             }
+            List<PackageInfo> kept = new ArrayList<>();
+            for (PackageInfo info : list) {
+                if (!hidden.contains(info.packageName)) {
+                    kept.add(info);
+                }
+            }
+            return kept;
         });
 
-        hookAll(pm, "getInstalledApplications", new XC_MethodHook() {
-            @Override
+        hookAll(pm, "getInstalledApplications", chain -> {
             @SuppressWarnings("unchecked")
-            protected void afterHookedMethod(MethodHookParam param) {
-                List<ApplicationInfo> list = (List<ApplicationInfo>) param.getResult();
-                if (list == null) {
-                    return;
-                }
-                List<ApplicationInfo> kept = new ArrayList<>();
-                for (ApplicationInfo info : list) {
-                    if (!hidden.contains(info.packageName)) {
-                        kept.add(info);
-                    }
-                }
-                param.setResult(kept);
+            List<ApplicationInfo> list = (List<ApplicationInfo>) chain.proceed();
+            if (list == null) {
+                return null;
             }
+            List<ApplicationInfo> kept = new ArrayList<>();
+            for (ApplicationInfo info : list) {
+                if (!hidden.contains(info.packageName)) {
+                    kept.add(info);
+                }
+            }
+            return kept;
         });
     }
 
-    private static void hookSensors(XSharedPreferences prefs) {
+    private void hookSensors(SharedPreferences prefs) {
         if (!prefs.getBoolean(Prefs.REALISTIC_SENSORS, false)) {
             return;
         }
-        Class<?> queue = XposedHelpers.findClassIfExists(
+        Class<?> queue = findClassIfExists(
                 "android.hardware.SystemSensorManager$SensorEventQueue", null);
         if (queue == null) {
-            XposedBridge.log(TAG + "no SensorEventQueue");
+            log(Log.WARN, TAG, "no SensorEventQueue");
             return;
         }
-        hookAll(queue, "dispatchSensorEvent", new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                if (param.args.length < 2 || !(param.args[1] instanceof float[])) {
-                    return;
-                }
-                float[] values = (float[]) param.args[1];
+        hookAll(queue, "dispatchSensorEvent", chain -> {
+            List<Object> args = chain.getArgs();
+            if (args.size() >= 2 && args.get(1) instanceof float[]) {
+                float[] values = (float[]) args.get(1);
                 for (int i = 0; i < values.length; i++) {
                     float value = values[i];
                     // Only perturb a reading that is already a varying measurement. Adding noise to
@@ -833,23 +776,24 @@ public class Hook implements IXposedHookLoadPackage {
                     }
                 }
             }
+            return chain.proceed();
         });
     }
 
-    private static void hookProxy(XSharedPreferences prefs, Map<Field, String> v) {
+    private void hookProxy(SharedPreferences prefs, Map<Field, String> v) {
         if (!prefs.getBoolean(Prefs.PROXY_ENABLED, false)) {
             return;
         }
         String host = v.get(Field.PROXY_HOST);
         if (host == null) {
-            XposedBridge.log(TAG + "proxy enabled but no host set");
+            log(Log.WARN, TAG, "proxy enabled but no host set");
             return;
         }
         int port;
         try {
             port = Integer.parseInt(v.getOrDefault(Field.PROXY_PORT, "8080"));
         } catch (NumberFormatException e) {
-            XposedBridge.log(TAG + "bad proxy port: " + v.get(Field.PROXY_PORT));
+            log(Log.WARN, TAG, "bad proxy port: " + v.get(Field.PROXY_PORT));
             return;
         }
 
@@ -869,13 +813,13 @@ public class Hook implements IXposedHookLoadPackage {
 
                 @Override
                 public void connectFailed(URI uri, SocketAddress address, java.io.IOException failure) {
-                    XposedBridge.log(TAG + "proxy connect failed for " + uri + ": " + failure);
+                    log(Log.WARN, TAG, "proxy connect failed for " + uri, failure);
                 }
             };
             ProxySelector.setDefault(selector);
-            hookAll(ProxySelector.class, "getDefault", XC_MethodReplacement.returnConstant(selector));
+            hookAll(ProxySelector.class, "getDefault", chain -> selector);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "hookProxy: " + t);
+            log(Log.WARN, TAG, "hookProxy", t);
         }
     }
 
@@ -929,31 +873,83 @@ public class Hook implements IXposedHookLoadPackage {
         return entries;
     }
 
-    private static void constant(Class<?> cls, String name, String value) {
+    private void constant(Class<?> cls, String name, String value) {
         if (value == null) {
             return;
         }
         try {
-            XC_MethodHook hook = XC_MethodReplacement.returnConstant(value);
+            XposedInterface.Hooker hooker = chain -> value;
             for (Method method : cls.getDeclaredMethods()) {
                 Class<?> type = method.getReturnType();
                 if (method.getName().equals(name) && (type == String.class || type == CharSequence.class)
                         && !Modifier.isAbstract(method.getModifiers())) {
-                    XposedBridge.hookMethod(method, hook);
+                    hook(method).intercept(hooker);
                 }
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + cls.getName() + "." + name + ": " + t);
+            log(Log.WARN, TAG, cls.getName() + "." + name, t);
         }
     }
 
-    private static int hookAll(Class<?> cls, String name, XC_MethodHook hook) {
+    private int hookAll(Class<?> cls, String name, XposedInterface.Hooker hooker) {
+        int count = 0;
         try {
-            return XposedBridge.hookAllMethods(cls, name, hook).size();
+            for (Method method : cls.getDeclaredMethods()) {
+                if (method.getName().equals(name) && !Modifier.isAbstract(method.getModifiers())) {
+                    hook(method).intercept(hooker);
+                    count++;
+                }
+            }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + cls.getName() + "." + name + ": " + t);
-            return 0;
+            log(Log.WARN, TAG, cls.getName() + "." + name, t);
         }
+        return count;
+    }
+
+    private static Class<?> findClassIfExists(String className, ClassLoader classLoader) {
+        try {
+            ClassLoader loader = classLoader != null ? classLoader : Hook.class.getClassLoader();
+            return Class.forName(className, false, loader);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static java.lang.reflect.Field findField(Class<?> cls, String name)
+            throws NoSuchFieldException {
+        for (Class<?> c = cls; c != null; c = c.getSuperclass()) {
+            try {
+                java.lang.reflect.Field field = c.getDeclaredField(name);
+                field.setAccessible(true);
+                return field;
+            } catch (NoSuchFieldException ignored) {
+            }
+        }
+        throw new NoSuchFieldException(cls.getName() + "." + name);
+    }
+
+    private static void setStaticObjectField(Class<?> cls, String name, Object value)
+            throws ReflectiveOperationException {
+        findField(cls, name).set(null, value);
+    }
+
+    private static void setObjectField(Object target, String name, Object value)
+            throws ReflectiveOperationException {
+        findField(target.getClass(), name).set(target, value);
+    }
+
+    private static Object invokeMethod(
+            Object target, String name, Class<?>[] paramTypes, Object... args)
+            throws ReflectiveOperationException {
+        for (Class<?> c = target.getClass(); c != null; c = c.getSuperclass()) {
+            try {
+                Method method = c.getDeclaredMethod(name, paramTypes);
+                method.setAccessible(true);
+                return method.invoke(target, args);
+            } catch (NoSuchMethodException ignored) {
+            }
+        }
+        throw new NoSuchMethodException(target.getClass().getName() + "." + name);
     }
 
     private static byte[] macBytes(String mac) {
