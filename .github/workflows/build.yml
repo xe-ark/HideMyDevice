@@ -15,7 +15,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
-      contents: write   # needed to publish a GitHub Release on tag pushes
+      contents: write   # needed to publish a GitHub Release
     env:
       SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
 
@@ -62,8 +62,9 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v1.3.0-api102
+          name: HideMyDevice v1.3.0-api102
           files: dist/*-release.apk
           generate_release_notes: true
