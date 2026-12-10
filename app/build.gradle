@@ -4,7 +4,7 @@ plugins {
 
 android {
     namespace = 'com.hidemydevice.app'
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         // Must match the module repo name in Xposed-Modules-Repo

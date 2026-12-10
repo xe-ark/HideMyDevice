@@ -41,13 +41,7 @@ jobs:
       - name: Build debug and release APKs
         run: |
           chmod +x gradlew
-          set -o pipefail
-          if ! ./gradlew assembleDebug assembleRelease --no-daemon 2>&1 | tee build.log; then
-            tail -n 60 build.log | while IFS= read -r line; do
-              echo "::error::$line"
-            done
-            exit 1
-          fi
+          ./gradlew assembleDebug assembleRelease --stacktrace
         env:
           SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
           SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
