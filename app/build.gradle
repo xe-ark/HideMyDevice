@@ -46,7 +46,7 @@ android {
 
     packaging {
         resources {
-            merges += 'META-INF/xposed/*'
+            merges.add('META-INF/xposed/*')
         }
     }
 
